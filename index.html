@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Ultimate Integrated Sandbox - Fixed & Optimized</title>
+
+<style>
+body{
+ margin:0;
+ overflow:hidden;
+ background:black;
+ font-family: 'Segoe UI', Arial, sans-serif;
+ user-select: none;
+}
+
+#hud{
+ position:absolute;
+ top:15px;
+ left:15px;
+ color:white;
+ z-index:20;
+ font-size:16px;
+ text-shadow:2px 2px 4px rgba(0,0,0,0.8);
+ background: rgba(0,0,0,0.5);
+ padding: 12px;
+ border-radius: 6px;
+ pointer-events: none;
+}
+#hud div { margin-bottom: 4px; }
+
+#crosshair{
+ position:absolute;
+ left:50%;
+ top:50%;
+ transform:translate(-50%,-50%);
+ color: #00ffff;
+ font-size:28px;
+ font-weight: bold;
+ z-index:20;
+ pointer-events: none;
+ text-shadow: 1px 1px 2px black;
+}
+
+#edit-prompt {
+ position: absolute;
+ bottom: 12%;
+ left: 50%;
+ transform: translateX(-50%);
+ color: #00ffff;
+ font-size: 20px;
+ font-weight: bold;
+ text-shadow: 2px 2px 4px black;
+ display: none;
+ z-index: 25;
+ background: rgba(0,0,0,0.7);
+ padding: 10px 20px;
+ border-radius: 5px;
+ pointer-events: none;
+}
+</style>
+</head>
+<body>
+
+<div id="hud">
+ <div>🖱️ Left Click = Shoot / Select Tiles</div>
+ <div>🔍 Right Click = Scope Aim down Sights</div>
+ <div>⌨️ W, A, S, D = Normalized Movement (+ Shift to Sprint)</div>
+ <div>🛠️ G = Toggle Edit Mode (Look at Wall/Floor/Cone)</div>
+ <div>⌨️ 1 / 2 / 3 = Switch Weapons</div>
+</div>
+
+<div id="crosshair">+</div>
+<div id="edit-prompt">EDIT MODE: Free Mouse! Click tiles, then press 'G' to confirm!</div>
+
+<script type="module">
+import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.160/build/three.module.js";
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x7ec0ee);
+
+const camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 1000);
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(window.innerWidth,window.innerHeight);
+renderer.shadowMap.enabled = true;
+document.body.appendChild(renderer.domElement);
+
+const light = new THREE.DirectionalLight(0xffffff,1.4);
+light.position.set(30,60,20);
+light.castShadow = true;
+scene.add(light);
+
+scene.add(new THREE.AmbientLight(0xffffff,0.6));
+
+const ground = new THREE.Mesh(
+ new THREE.PlaneGeometry(500,500),
+ new THREE.MeshStandardMaterial({color:0x49a34f})
+);
+ground.rotation.x = -Math.PI/2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+const buildStructures = []; 
+const bullets = [];
+const keys = {};
+
+let currentWeapon = "ar";
+let aiming = false;
+let isEditing = false;
+let editingStructure = null;
+
+let cameraPitch = 0; 
+let currentCamDist = 11;
+let currentCamHeight = 5.5;
+let currentCamSideOffset = 1.8;
+
+const editRaycaster = new THREE.Raycaster();
+const mouse2D = new THREE.Vector2(0, 0);
+
+function createCharacter(){
+ const g = new THREE.Group();
+
+ const body = new THREE.Mesh(
+  new THREE.BoxGeometry(1.4,2.5,1),
+  new THREE.MeshStandardMaterial({color:0x00ccff, flatShading:true})
+ );
+ body.position.y = 1.25;
+ body.castShadow = true;
+
+ const head = new THREE.Mesh(
+  new THREE.BoxGeometry(1.1,1.1,1.1),
+  new THREE.MeshStandardMaterial({color:0xffd6b3, flatShading:true})
+ );
+ head.position.y = 3.05;
+ head.castShadow = true;
+
+ const weaponGroup = new THREE.Group();
+ weaponGroup.position.set(0.8, 1.8, -0.4); 
+
+ const ar = new THREE.Mesh(new THREE.BoxGeometry(0.20,0.20,1.8), new THREE.MeshStandardMaterial({color:0x111111})); ar.position.z = -0.6; 
+ const shotgun = new THREE.Mesh(new THREE.BoxGeometry(0.25,0.30,1.5), new THREE.MeshStandardMaterial({color:0x663300})); shotgun.position.z = -0.5; shotgun.visible = false;
+ const sniper = new THREE.Mesh(new THREE.BoxGeometry(0.18,0.22,2.4), new THREE.MeshStandardMaterial({color:0x444444})); sniper.position.z = -0.8; sniper.visible = false;
+
+ weaponGroup.add(ar, shotgun, sniper);
+ g.add(body, head, weaponGroup);
+ g.guns = { ar, shotgun, sniper };
+ g.weaponGroup = weaponGroup;
+
+ return g;
+}
+const player = createCharacter();
+scene.add(player);
+
+// --- Modular Build Placement Factories ---
+function createEditableWall(x, z) {
+ const wallGroup = new THREE.Group();
+ wallGroup.position.set(x, 0, z);
+ wallGroup.userData = { type: "wall" };
+ wallGroup.tilesData = [
+  { id: 0, selected: false, col: 0, row: 0 }, { id: 1, selected: false, col: 1, row: 0 },
+  { id: 2, selected: false, col: 0, row: 1 }, { id: 3, selected: false, col: 1, row: 1 }
+ ];
+ const tileSize = 3.0; const thick = 0.2;
+ const mat = new THREE.MeshStandardMaterial({ color: 0xd2b48c, roughness: 0.7, side: THREE.DoubleSide });
+
+ wallGroup.tilesData.forEach(tile => {
+  const tMesh = new THREE.Mesh(new THREE.BoxGeometry(tileSize, tileSize, thick), mat.clone());
+  tMesh.position.set((tile.col === 0) ? -tileSize/2 : tileSize/2, (tile.row === 0) ? tileSize/2 : tileSize + tileSize/2, 0);
+  tMesh.castShadow = true; tMesh.receiveShadow = true;
+  tMesh.userData = { parentStructure: wallGroup, tileId: tile.id };
+  wallGroup.add(tMesh);
+ });
+ scene.add(wallGroup); buildStructures.push(wallGroup);
+}
+
+function createEditableFloor(x, y, z) {
+ const floorGroup = new THREE.Group();
+ floorGroup.position.set(x, y, z);
+ floorGroup.userData = { type: "floor" };
+ floorGroup.tilesData = [
+  { id: 0, selected: false, col: 0, row: 0 }, { id: 1, selected: false, col: 1, row: 0 },
+  { id: 2, selected: false, col: 0, row: 1 }, { id: 3, selected: false, col: 1, row: 1 }
+ ];
+ const tileSize = 3.0; const thick = 0.2;
+ const mat = new THREE.MeshStandardMaterial({ color: 0x5a9be6, roughness: 0.6, side: THREE.DoubleSide });
+
+ floorGroup.tilesData.forEach(tile => {
+  const tMesh = new THREE.Mesh(new THREE.BoxGeometry(tileSize, thick, tileSize), mat.clone());
+  tMesh.position.set((tile.col === 0) ? -tileSize/2 : tileSize/2, 0, (tile.row === 0) ? -tileSize/2 : tileSize/2);
+  tMesh.castShadow = true; tMesh.receiveShadow = true;
+  tMesh.userData = { parentStructure: floorGroup, tileId: tile.id };
+  floorGroup.add(tMesh);
+ });
+ scene.add(floorGroup); buildStructures.push(floorGroup);
+}
+
+function createEditableCone(x, y, z) {
+ const coneGroup = new THREE.Group();
+ coneGroup.position.set(x, y, z);
+ coneGroup.userData = { type: "cone" };
+ coneGroup.tilesData = [
+  { id: 0, selected: false, col: 0, row: 0 }, { id: 1, selected: false, col: 1, row: 0 },
+  { id: 2, selected: false, col: 0, row: 1 }, { id: 3, selected: false, col: 1, row: 1 }
+ ];
+ const baseSize = 1.5; const peakHeight = 1.5;
+ const mat = new THREE.MeshStandardMaterial({ color: 0xbf5ae6, roughness: 0.6, side: THREE.DoubleSide });
+
+ coneGroup.tilesData.forEach(tile => {
+  const geom = new THREE.BufferGeometry();
+  const xMin = (tile.col === 0) ? -baseSize : 0;
+  const xMax = (tile.col === 0) ? 0 : baseSize;
+  const zMin = (tile.row === 0) ? -baseSize : 0;
+  const zMax = (tile.row === 0) ? 0 : baseSize;
+
+  const vertices = new Float32Array([
+   xMin, 0, zMin,  xMax, 0, zMin,  0, peakHeight, 0,
+   xMax, 0, zMin,  xMax, 0, zMax,  0, peakHeight, 0,
+   xMax, 0, zMax,  xMin, 0, zMax,  0, peakHeight, 0,
+   xMin, 0, zMax,  xMin, 0, zMin,  0, peakHeight, 0
+  ]);
+
+  geom.setAttribute('position', new THREE.BufferAttribute(vertices, 3));
+  geom.computeVertexNormals();
+
+  const tMesh = new THREE.Mesh(geom, mat.clone());
+  tMesh.castShadow = true; tMesh.receiveShadow = true;
+  tMesh.userData = { parentStructure: coneGroup, tileId: tile.id };
+  coneGroup.add(tMesh);
+ });
+ scene.add(coneGroup); buildStructures.push(coneGroup);
+}
+
+// Generate Level Build Anchors
+createEditableWall(0, -8);
+createEditableFloor(-6, 3.5, -8);
+createEditableCone(6, 0, -8);
+
+// --- Controls Processing Matrix ---
+document.body.addEventListener("click",()=>{
+ if (!isEditing) document.body.requestPointerLock();
+});
+
+document.addEventListener("contextmenu",e=> e.preventDefault());
+
+document.addEventListener("mousemove",e=>{
+ if(document.pointerLockElement===document.body){
+  player.rotation.y -= e.movementX * 0.0025;
+  cameraPitch -= e.movementY * 0.002;
+  cameraPitch = Math.max(-Math.PI/4, Math.min(Math.PI/4, cameraPitch));
+ } else if (isEditing) {
+  mouse2D.x = (e.clientX / window.innerWidth) * 2 - 1;
+  mouse2D.y = -(e.clientY / window.innerHeight) * 2 + 1;
+ }
+});
+
+document.addEventListener("mousedown",e=>{
+ if(document.pointerLockElement !== document.body && !isEditing) return;
+
+ if(e.button === 0){
+  if (isEditing) {
+   editRaycaster.setFromCamera(mouse2D, camera);
+   const intersects = editRaycaster.intersectObjects(editingStructure.children);
+   const validTile = intersects.find(i => i.object.userData && i.object.userData.tileId !== undefined);
+   if (validTile) {
+    const tileId = validTile.object.userData.tileId;
+    const tileData = editingStructure.tilesData.find(t => t.id === tileId);
+    tileData.selected = !tileData.selected;
+    validTile.object.material.color.setHex(tileData.selected ? 0x00ffff : 0xddddff);
+    validTile.object.material.opacity = tileData.selected ? 0.6 : 0.4;
+   }
+  } else {
+   // Shoot System
+   const bullet = new THREE.Mesh(new THREE.SphereGeometry(0.15,8,8), new THREE.MeshBasicMaterial({color:0xffff00}));
+   const spawnPos = new THREE.Vector3();
+   player.weaponGroup.getWorldPosition(spawnPos);
+   bullet.position.copy(spawnPos);
+
+   const targetVector = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+   bullet.velocity = targetVector.normalize().multiplyScalar(3.0);
+   bullets.push(bullet); scene.add(bullet);
+  }
+ }
+
+ if(e.button === 2 && !isEditing){
+  aiming = true;
+ }
+});
+
+document.addEventListener("mouseup",e=>{
+ if(e.button === 2) aiming = false;
+});
+
+document.addEventListener("keydown",e=>{
+ const pressedKey = e.key.toLowerCase();
+ keys[pressedKey] = true;
+
+ if(e.key==="1") switchWeapon("ar");
+ if(e.key==="2") switchWeapon("shotgun");
+ if(e.key==="3") switchWeapon("sniper");
+
+ if(pressedKey === "g") toggleEditMode();
+});
+
+document.addEventListener("keyup",e=>{ keys[e.key.toLowerCase()] = false; });
+
+function switchWeapon(type){
+ currentWeapon = type;
+ player.guns.ar.visible = false; player.guns.shotgun.visible = false; player.guns.sniper.visible = false;
+ player.guns[type].visible = true;
+}
+
+function toggleEditMode() {
+ const crosshairRaycaster = new THREE.Raycaster();
+ if (!isEditing) {
+  crosshairRaycaster.setFromCamera(new THREE.Vector2(0,0), camera);
+  const targets = []; 
+  buildStructures.forEach(str => str.children.forEach(c => targets.push(c)));
+  
+  const intersects = crosshairRaycaster.intersectObjects(targets);
+  if (intersects.length > 0 && intersects[0].distance < 18) {
+   aiming = false;
+   editingStructure = intersects[0].object.userData.parentStructure;
+   isEditing = true; 
+   document.exitPointerLock();
+   document.getElementById("edit-prompt").style.display = "block";
+   
+   editingStructure.children.forEach(child => {
+    const tileData = editingStructure.tilesData.find(t => t.id === child.userData.tileId);
+    child.visible = true; 
+    child.material.transparent = true;
+    child.material.opacity = tileData.selected ? 0.6 : 0.4;
+    child.material.color.setHex(tileData.selected ? 0x00ffff : 0xddddff);
+   });
+  }
+ } else {
+  isEditing = false; 
+  document.getElementById("edit-prompt").style.display = "none"; 
+  document.body.requestPointerLock();
+  
+  let defaultColor = 0xd2b48c;
+  if (editingStructure.userData.type === "floor") defaultColor = 0x5a9be6;
+  if (editingStructure.userData.type === "cone") defaultColor = 0xbf5ae6;
+
+  editingStructure.children.forEach(child => {
+   const tileData = editingStructure.tilesData.find(t => t.id === child.userData.tileId);
+   if (tileData.selected) {
+    child.visible = false;
+   } else {
+    child.visible = true;
+    child.material.transparent = false;
+    child.material.opacity = 1.0;
+    child.material.color.setHex(defaultColor);
+   }
+  });
+  editingStructure = null;
+ }
+}
+
+function move(){
+ const speed = keys["shift"] ? 0.6 : 0.3;
+ const forward = new THREE.Vector3(-Math.sin(player.rotation.y), 0, -Math.cos(player.rotation.y));
+ const right = new THREE.Vector3(Math.cos(player.rotation.y), 0, -Math.sin(player.rotation.y));
+ const oldPos = player.position.clone();
+ 
+ let moveDirection = new THREE.Vector3(0, 0, 0);
+ if(keys["w"]) moveDirection.add(forward);
+ if(keys["s"]) moveDirection.add(forward.clone().negate());
+ if(keys["a"]) moveDirection.add(right.clone().negate());
+ if(keys["d"]) moveDirection.add(right);
+
+ if(moveDirection.lengthSq() > 0 && !isEditing) {
+  moveDirection.normalize();
+  player.position.add(moveDirection.multiplyScalar(speed));
+ }
+
+ // Integrated Structural Collision Solver
+ buildStructures.forEach(str => {
+  str.children.forEach(child => {
+   if (child.visible && !isEditing) {
+    const playerBox = new THREE.Box3().setFromCenterAndSize(player.position, new THREE.Vector3(1.4, 2.5, 1));
+    const objectBox = new THREE.Box3().setFromObject(child);
+    if (playerBox.intersectsBox(objectBox)) player.position.copy(oldPos);
+   }
+  });
+ });
+
+ // Dynamic View Matrix Calculation
+ let targetDist = aiming ? 4.5 : 11;
+ let targetHeight = aiming ? 2.5 : 5.5;
+ let targetSideOffset = aiming ? 1.2 : 1.8;
+
+ currentCamDist += (targetDist - currentCamDist) * 0.15;
+ currentCamHeight += (targetHeight - currentCamHeight) * 0.15;
+ currentCamSideOffset += (targetSideOffset - currentCamSideOffset) * 0.15;
+
+ const camOffset = new THREE.Vector3(currentCamSideOffset, currentCamHeight, currentCamDist)
+  .applyAxisAngle(new THREE.Vector3(1, 0, 0), cameraPitch)
+  .applyAxisAngle(new THREE.Vector3(0, 1, 0), player.rotation.y);
+
+ camera.position.copy(player.position).add(camOffset);
+
+ const lookTarget = player.position.clone().add(
+  new THREE.Vector3(0, aiming ? 2.2 : 2.6, -5)
+   .applyAxisAngle(new THREE.Vector3(1, 0, 0), cameraPitch)
+   .applyAxisAngle(new THREE.Vector3(0, 1, 0), player.rotation.y)
+ );
+ camera.lookAt(lookTarget);
+}
+
+function updateBullets(){
+ for(let i=bullets.length-1;i>=0;i--){
+  const b = bullets[i]; b.position.add(b.velocity);
+  if(Math.abs(b.position.x) > 500 || Math.abs(b.position.z) > 500){
+   scene.remove(b); bullets.splice(i,1);
+  }
+ }
+}
+
+function animate(){
+ requestAnimationFrame(animate);
+ move();
+ updateBullets();
+ renderer.render(scene,camera);
+}
+animate();
+
+window.addEventListener("resize",()=>{
+ camera.aspect = window.innerWidth/window.innerHeight;
+ camera.updateProjectionMatrix();
+ renderer.setSize(window.innerWidth,window.innerHeight);
+});
+</script>
+
+</body>
+</html>
